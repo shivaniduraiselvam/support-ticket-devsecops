@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
@@ -9,6 +11,10 @@ tickets = []
 class NewTicket(BaseModel):
     title: str
     description: str
+
+
+class TicketUpdate(BaseModel):
+    status: Literal["open", "closed"]
 
 
 @app.get("/hello")
@@ -32,5 +38,14 @@ def create_ticket(new_ticket: NewTicket):
 def view_ticket(ticket_id: int):
     for ticket in tickets:
         if ticket["id"] == ticket_id:
+            return ticket
+    raise HTTPException(status_code=404, detail="Ticket not found")
+
+
+@app.patch("/tickets/{ticket_id}")
+def update_ticket(ticket_id: int, update: TicketUpdate):
+    for ticket in tickets:
+        if ticket["id"] == ticket_id:
+            ticket["status"] = update.status
             return ticket
     raise HTTPException(status_code=404, detail="Ticket not found")
