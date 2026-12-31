@@ -13,6 +13,7 @@ from pydantic import BaseModel
 load_dotenv()
 DEMO_PASSWORD = os.environ["DEMO_PASSWORD"]
 EIGHT_HOURS = 8 * 60 * 60
+TEST_USERS = [("alice", "customer"), ("bob", "customer"), ("sam", "staff")]
 
 app = FastAPI()
 
@@ -40,24 +41,27 @@ def set_up_database():
                 id INTEGER PRIMARY KEY,
                 title TEXT NOT NULL,
                 description TEXT NOT NULL,
-                status TEXT NOT NULL
+                status TEXT NOT NULL,
+                owner TEXT NOT NULL
             )
             """
         )
         count = db.execute("SELECT COUNT(*) FROM tickets").fetchone()[0]
         if count == 0:
             db.executemany(
-                "INSERT INTO tickets (title, description, status) VALUES (?, ?, ?)",
+                "INSERT INTO tickets (title, description, status, owner)"
+                " VALUES (?, ?, ?, ?)",
                 [
-                    ("Card not working", "My card was declined at the store", "open"),
-                    ("Cannot sign in", "The app says my password is wrong", "open"),
-                    ("Wrong fee", "I was charged a fee twice", "closed"),
+                    ("Card not working", "Declined at the store", "open", "alice"),
+                    ("Cannot sign in", "It says my password is wrong", "open", "bob"),
+                    ("Wrong fee", "I was charged a fee twice", "closed", "alice"),
                 ],
             )
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 username TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
                 salt BLOB NOT NULL,
                 password_hash BLOB NOT NULL
             )
@@ -72,11 +76,13 @@ def set_up_database():
             )
             """
         )
-        salt = secrets.token_bytes(16)
-        db.execute(
-            "INSERT OR REPLACE INTO users (username, salt, password_hash) VALUES (?, ?, ?)",
-            ("alice", salt, hash_password(DEMO_PASSWORD, salt)),
-        )
+        for username, role in TEST_USERS:
+            salt = secrets.token_bytes(16)
+            db.execute(
+                "INSERT OR REPLACE INTO users (username, role, salt, password_hash)"
+                " VALUES (?, ?, ?, ?)",
+                (username, role, salt, hash_password(DEMO_PASSWORD, salt)),
+            )
 
 
 set_up_database()
@@ -96,9 +102,12 @@ class TicketUpdate(BaseModel):
     status: Literal["open", "closed"]
 
 
-def find_ticket(db, ticket_id):
+def find_ticket(db, ticket_id, user):
     row = db.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
-    if row is None:
+    allowed = row is not None and (
+        user["role"] == "staff" or row["owner"] == user["username"]
+    )
+    if not allowed:
         raise HTTPException(status_code=404, detail="Ticket not found")
     return dict(row)
 
@@ -107,12 +116,20 @@ def signed_in_user(request: Request):
     token = request.cookies.get("session", "")
     with open_database() as db:
         row = db.execute(
-            "SELECT username FROM sessions WHERE token = ? AND expires_at > ?",
+            "SELECT users.username, users.role FROM sessions"
+            " JOIN users ON users.username = sessions.username"
+            " WHERE token = ? AND expires_at > ?",
             (token, int(time.time())),
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=401, detail="Please sign in first")
-    return row["username"]
+    return dict(row)
+
+
+def staff_only(user: dict = Depends(signed_in_user)):
+    if user["role"] != "staff":
+        raise HTTPException(status_code=403, detail="Only bank staff can do this")
+    return user
 
 
 @app.post("/login")
@@ -152,27 +169,40 @@ def say_hello():
 
 
 @app.post("/tickets", status_code=201)
-def create_ticket(new_ticket: NewTicket, username: str = Depends(signed_in_user)):
+def create_ticket(new_ticket: NewTicket, user: dict = Depends(signed_in_user)):
     with open_database() as db:
         result = db.execute(
-            "INSERT INTO tickets (title, description, status) VALUES (?, ?, 'open')",
-            (new_ticket.title, new_ticket.description),
+            "INSERT INTO tickets (title, description, status, owner)"
+            " VALUES (?, ?, 'open', ?)",
+            (new_ticket.title, new_ticket.description, user["username"]),
         )
-        return find_ticket(db, result.lastrowid)
+        return find_ticket(db, result.lastrowid, user)
+
+
+@app.get("/tickets")
+def list_tickets(user: dict = Depends(signed_in_user)):
+    with open_database() as db:
+        if user["role"] == "staff":
+            rows = db.execute("SELECT * FROM tickets ORDER BY id")
+        else:
+            rows = db.execute(
+                "SELECT * FROM tickets WHERE owner = ? ORDER BY id", (user["username"],)
+            )
+        return [dict(row) for row in rows]
 
 
 @app.get("/tickets/{ticket_id}")
-def view_ticket(ticket_id: int, username: str = Depends(signed_in_user)):
+def view_ticket(ticket_id: int, user: dict = Depends(signed_in_user)):
     with open_database() as db:
-        return find_ticket(db, ticket_id)
+        return find_ticket(db, ticket_id, user)
 
 
 @app.patch("/tickets/{ticket_id}")
 def update_ticket(
-    ticket_id: int, update: TicketUpdate, username: str = Depends(signed_in_user)
+    ticket_id: int, update: TicketUpdate, user: dict = Depends(staff_only)
 ):
     with open_database() as db:
         db.execute(
             "UPDATE tickets SET status = ? WHERE id = ?", (update.status, ticket_id)
         )
-        return find_ticket(db, ticket_id)
+        return find_ticket(db, ticket_id, user)
