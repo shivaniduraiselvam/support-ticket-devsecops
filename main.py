@@ -8,6 +8,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 load_dotenv()
@@ -161,6 +162,15 @@ def logout(request: Request, response: Response):
         )
     response.delete_cookie("session")
     return {"message": "Signed out"}
+
+@app.get("/")
+def home_page():
+    return FileResponse("index.html")
+
+
+@app.get("/me")
+def who_am_i(user: dict = Depends(signed_in_user)):
+    return user
 
 
 @app.get("/hello")
